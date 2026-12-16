@@ -67,7 +67,7 @@ class MainActivity : Activity() {
         clipBtn = button("Salvar clipe (últimos ${RecorderService.CLIP_SECS}s)") {
             send(RecorderService.ACTION_SAVE)
         }
-        manualBtn = button("● GRAVAR MANUAL (máx. 1:30)") { send(RecorderService.ACTION_REC) }
+        manualBtn = button("● GRAVAR MANUAL (sem limite)") { send(RecorderService.ACTION_REC) }
         stopBtn = button("Parar tudo") { send(RecorderService.ACTION_STOP) }
         root.addView(startBtn)
         root.addView(clipBtn)
@@ -128,7 +128,7 @@ class MainActivity : Activity() {
             val s = (SystemClock.elapsedRealtime() - RecorderService.manualStart) / 1000
             "■ PARAR E SALVAR (%d:%02d)".format(s / 60, s % 60)
         } else {
-            "● GRAVAR MANUAL (máx. 1:30)"
+            "● GRAVAR MANUAL (sem limite)"
         }
     }
 
