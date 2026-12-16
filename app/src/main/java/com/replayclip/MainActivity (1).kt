@@ -81,7 +81,7 @@ class MainActivity : Activity() {
 
         root.addView(TextView(this).apply {
             text = "Os vídeos ficam em Filmes/ReplayClip.\n" +
-                "Vídeo: 30 FPS, 6 Mbps."
+                "Vídeo: 24 FPS, 6 Mbps."
             textSize = 13f
             gravity = Gravity.START
             setPadding(0, dp(20), 0, 0)
