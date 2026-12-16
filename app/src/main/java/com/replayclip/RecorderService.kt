@@ -510,6 +510,115 @@ class RecorderService : Service() {
 
     // ----------------------------------------------------------------- bolinha
 
-    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toIn
+    private fun circle(label: String, color: Int) = TextView(this).apply {
+        text = label
+        setTextColor(Color.WHITE)
+        textSize = 11f
+        gravity = Gravity.CENTER
+        setTypeface(typeface, android.graphics.Typeface.BOLD)
+        background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(color)
+        }
+        layoutParams = LinearLayout.LayoutParams(dp(54), dp(54)).apply {
+            setMargins(dp(4), dp(4), dp(4), dp(4))
+        }
+    }
 
-    private fun circle(label: String, color: Int) = TextView(this).apply
+    @SuppressLint("ClickableViewAccessibility")
+    private fun addOverlay() {
+        if (overlay != null) return
+        if (!Settings.canDrawOverlays(this)) return // sem permissão: só os botões da notificação
+        val wm = getSystemService(WINDOW_SERVICE) as WindowManager
+
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = dp(8)
+            y = dp(200)
+        }
+
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+        // arrastar a bolinha; toque curto = clique
+        fun attach(v: View, onClick: () -> Unit) {
+            var downX = 0f
+            var downY = 0f
+            var startX = 0
+            var startY = 0
+            var moved = false
+            v.setOnTouchListener { _, e ->
+                when (e.action) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downX = e.rawX; downY = e.rawY
+                        startX = lp.x; startY = lp.y
+                        moved = false
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = e.rawX - downX
+                        val dy = e.rawY - downY
+                        if (abs(dx) > dp(6) || abs(dy) > dp(6)) moved = true
+                        if (moved) {
+                            lp.x = startX + dx.toInt()
+                            lp.y = startY + dy.toInt()
+                            runCatching { wm.updateViewLayout(box, lp) }
+                        }
+                    }
+                    MotionEvent.ACTION_UP -> if (!moved) onClick()
+                }
+                true
+            }
+        }
+
+        val saveBtn = circle("SALVAR", Color.parseColor("#E53935"))
+        attach(saveBtn) {
+            if (running) {
+                toast("Salvando clipe dos últimos ${CLIP_SECS}s…")
+                saveClip(CLIP_SECS)
+            }
+        }
+        val recBtn = circle("REC", Color.parseColor("#424242"))
+        attach(recBtn) { toggleManual() }
+
+        box.addView(saveBtn)
+        box.addView(recBtn)
+        manualBtn = recBtn
+        overlay = box
+        runCatching { wm.addView(box, lp) }
+    }
+
+    private fun refreshOverlay() {
+        ui.post {
+            val b = manualBtn ?: return@post
+            val on = manualActive
+            b.text = if (on) "PARAR" else "REC"
+            (b.background as? GradientDrawable)?.setColor(
+                Color.parseColor(if (on) "#43A047" else "#424242")
+            )
+        }
+    }
+
+    private fun removeOverlay() {
+        val v = overlay ?: return
+        overlay = null
+        manualBtn = null
+        ui.post {
+            runCatching {
+                (getSystemService(WINDOW_SERVICE) as WindowManager).removeView(v)
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------- aviso
+
+    private fun toast(msg: String) {
+        ui.post { Toast.makeText(applicationContext, msg, Toast.LENGTH_SHORT).show() }
+    }
+}
