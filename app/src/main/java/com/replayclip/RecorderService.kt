@@ -510,7 +510,7 @@ class RecorderService : Service() {
 
     // ----------------------------------------------------------------- bolinha
 
-    private fun dp(v: Int) = (v * resources.displayMetrics.density).toIn
+        private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
     private fun circle(label: String, color: Int) = TextView(this).apply {
         text = label
         setTextColor(Color.WHITE)
