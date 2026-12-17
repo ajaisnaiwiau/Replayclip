@@ -81,14 +81,14 @@ class RecorderService : Service() {
 
         const val CHANNEL = "rec"
 
-        const val FPS = 24
+        const val FPS = 30
         const val BITRATE = 6_000_000
         const val CLIP_SECS = 15
 
-        private const val SAMPLE_RATE = 44100
-        private const val MAX_SIDE = 1280
-        private const val AUDIO_BITRATE = 96_000
-        private const val MIC_GAIN = 3.0f
+        private const val SAMPLE_RATE = 48000
+        private const val MAX_SIDE = 1600
+        private const val AUDIO_BITRATE = 160_000
+        private const val MIC_GAIN = 1.5f
 
         @Volatile var running = false
         @Volatile var manualOn = false
