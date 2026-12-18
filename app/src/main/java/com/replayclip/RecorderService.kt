@@ -81,7 +81,7 @@ class RecorderService : Service() {
 
         const val CHANNEL = "rec"
 
-        const val FPS = 30
+        const val FPS = 60
         const val BITRATE = 6_000_000
         const val CLIP_SECS = 15
 
@@ -557,7 +557,6 @@ class RecorderService : Service() {
 
             while (recording) {
                 val n: Int
-
                 if (s != null) {
                     n = s.read(a, 0, a.size)
                     if (n > 0 && m != null) {
@@ -573,7 +572,6 @@ class RecorderService : Service() {
                         a[i] = (a[i] * MIC_GAIN).toInt().coerceIn(-32768, 32767).toShort()
                     }
                 }
-
                 if (n < 0) break
                 if (n == 0) continue
 
@@ -586,11 +584,10 @@ class RecorderService : Service() {
                     val pts = System.nanoTime() / 1000 - n * 1_000_000L / SAMPLE_RATE
                     e.queueInputBuffer(idx, 0, n * 2, pts, 0)
                 }
-
                 drain(e, info, audio, false, 0)
             }
         } catch (e: Exception) {
-            // Áudio é extra: se falhar, o vídeo continua.
+            // áudio é extra: se falhar, o vídeo continua
         } finally {
             runCatching { sysRec?.stop() }
             runCatching { sysRec?.release() }
@@ -607,33 +604,27 @@ class RecorderService : Service() {
         val snap = synchronized(lock) {
             Snap(ArrayList(video), ArrayList(audio), videoFormat, audioFormat)
         }
-
         if (snap.video.isEmpty() || snap.vf == null) {
             toast("Ainda não há vídeo gravado. Tente de novo em alguns segundos.")
             return
         }
-
         Thread({ writeClip(snap, secs) }, "rc-save").start()
     }
 
     private fun writeClip(s: Snap, secs: Int) {
         var uri: android.net.Uri? = null
-
         try {
             val vf = s.vf ?: return
-            fun isKey(x: Sample) =
-                (x.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+            fun isKey(x: Sample) = (x.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
 
             val endPts = s.video.last().ptsUs
             val wanted = endPts - secs * 1_000_000L
             val first = s.video.lastOrNull { it.ptsUs <= wanted && isKey(it) }
                 ?: s.video.firstOrNull { isKey(it) }
-
             if (first == null) {
                 toast("Sem quadro-chave ainda. Tente de novo.")
                 return
             }
-
             val base = first.ptsUs
             val vl = s.video.filter { it.ptsUs >= base }
             val af = s.af
@@ -644,10 +635,7 @@ class RecorderService : Service() {
                 put(MediaStore.Video.Media.DISPLAY_NAME, name)
                 put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
                 if (Build.VERSION.SDK_INT >= 29) {
-                    put(
-                        MediaStore.Video.Media.RELATIVE_PATH,
-                        Environment.DIRECTORY_MOVIES + "/ReplayClip"
-                    )
+                    put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/ReplayClip")
                 }
             }
 
@@ -657,11 +645,7 @@ class RecorderService : Service() {
 
             val pfd = resolver.openFileDescriptor(uri, "w")
                 ?: throw IOException("Não consegui abrir o arquivo")
-
-            val mux = MediaMuxer(
-                pfd.fileDescriptor,
-                MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4
-            )
+            val mux = MediaMuxer(pfd.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
 
             var vTrack = -1
             var aTrack = -1
@@ -674,7 +658,6 @@ class RecorderService : Service() {
                 bi.set(0, sm.data.size, sm.ptsUs - base, sm.flags)
                 mux.writeSampleData(vTrack, ByteBuffer.wrap(sm.data), bi)
             }
-
             for (sm in al) {
                 bi.set(0, sm.data.size, sm.ptsUs - base, sm.flags)
                 mux.writeSampleData(aTrack, ByteBuffer.wrap(sm.data), bi)
@@ -694,26 +677,25 @@ class RecorderService : Service() {
     // ------------------------------------------------------------ gravação manual
 
     private fun toggleManual() {
-        if (manualActive) stopManual() else startManual()
+        if (manualActive) {
+            stopManual()
+        } else {
+            startManual()
+        }
     }
 
     private fun startManual() {
         synchronized(muxLock) {
             if (manualActive) return
-
             try {
                 val name = "Manual_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())}.mp4"
                 val values = ContentValues().apply {
                     put(MediaStore.Video.Media.DISPLAY_NAME, name)
                     put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
                     if (Build.VERSION.SDK_INT >= 29) {
-                        put(
-                            MediaStore.Video.Media.RELATIVE_PATH,
-                            Environment.DIRECTORY_MOVIES + "/ReplayClip"
-                        )
+                        put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/ReplayClip")
                     }
                 }
-
                 val uri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
                     ?: throw IOException("Não criou arquivo")
                 val pfd = contentResolver.openFileDescriptor(uri, "w")
@@ -749,10 +731,8 @@ class RecorderService : Service() {
     private fun stopManual() {
         synchronized(muxLock) {
             if (!manualActive) return
-
             manualActive = false
             manualOn = false
-
             try {
                 closeManualOutput(deleteFile = false)
                 ui.post { toast("Gravação manual salva! 🎬") }
@@ -771,109 +751,66 @@ class RecorderService : Service() {
 
     private fun addOverlay() {
         if (overlay != null) return
+        val wm = getSystemService(WINDOW_SERVICE) as WindowManager
+        val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        else
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_SYSTEM_ALERT
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
-            !Settings.canDrawOverlays(this)
-        ) {
-            return
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            type,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = 16
+            y = 120
         }
 
-        try {
-            val wm = getSystemService(WINDOW_SERVICE) as WindowManager
-            val type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-
-            val params = WindowManager.LayoutParams(
-                WindowManager.LayoutParams.WRAP_CONTENT,
-                WindowManager.LayoutParams.WRAP_CONTENT,
-                type,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
-                PixelFormat.TRANSLUCENT
-            ).apply {
-                gravity = Gravity.TOP or Gravity.START
-                x = 16
-                y = 120
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(12, 10, 12, 10)
+            background = GradientDrawable().apply {
+                setColor(Color.argb(180, 0, 0, 0))
+                cornerRadius = 24f
             }
+        }
 
-            val box = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                setPadding(12, 10, 12, 10)
-                background = GradientDrawable().apply {
-                    setColor(Color.argb(180, 0, 0, 0))
-                    cornerRadius = 24f
-                }
-            }
+        manualBtn = TextView(this).apply {
+            text = "● REC"
+            setTextColor(Color.WHITE)
+            textSize = 14f
+            setPadding(10, 4, 10, 4)
+        }
 
-            manualBtn = TextView(this).apply {
-                text = "● REC"
-                setTextColor(Color.WHITE)
-                textSize = 14f
-                setPadding(10, 4, 10, 4)
-                setOnClickListener {
-                    if (running && isRemoteActive()) toggleManual()
-                    else toast("Função bloqueada pelo servidor.")
-                }
-            }
+        overlayClipBtn = TextView(this).apply {
+            text = "💾"
+            setTextColor(Color.WHITE)
+            textSize = 14f
+            setPadding(10, 4, 10, 4)
+        }
 
-            overlayClipBtn = TextView(this).apply {
-                text = "15s"
-                setTextColor(Color.WHITE)
-                textSize = 10f
-                setPadding(8, 4, 8, 4)
-                setOnClickListener {
-                    if (running && isRemoteActive()) saveClip(CLIP_SECS)
-                    else toast("Função bloqueada pelo servidor.")
-                }
-            }
+        box.addView(manualBtn)
+        box.addView(overlayClipBtn)
+        overlay = box
+        wm.addView(box, params)
 
-            box.addView(manualBtn)
-            box.addView(overlayClipBtn)
-
-            wm.addView(box, params)
-            overlay = box
-
-            // Permite arrastar a janela pela caixa ou pelos botões.
-            // Um toque sem movimento continua acionando o botão normalmente.
-            val dragListener = View.OnTouchListener { view, event ->
-                when (event.action) {
-                    MotionEvent.ACTION_DOWN -> {
-                        view.tag = floatArrayOf(
-                            event.rawX, event.rawY, params.x.toFloat(), params.y.toFloat()
-                        )
-                        true
+        box.setOnTouchListener { v, ev ->
+            when (ev.action) {
+                MotionEvent.ACTION_DOWN -> true
+                MotionEvent.ACTION_UP -> {
+                    when (v) {
+                        manualBtn -> toggleManual()
+                        overlayClipBtn -> if (running && isRemoteActive()) saveClip(CLIP_SECS)
+                        else toast("Função bloqueada pelo servidor.")
                     }
-                    MotionEvent.ACTION_MOVE -> {
-                        val start = view.tag as? FloatArray
-                        if (start != null) {
-                            params.x = (start[2] + event.rawX - start[0]).toInt()
-                            params.y = (start[3] + event.rawY - start[1]).toInt()
-                            runCatching { wm.updateViewLayout(box, params) }
-                        }
-                        true
-                    }
-                    MotionEvent.ACTION_UP -> {
-                        val start = view.tag as? FloatArray
-                        if (start != null) {
-                            val dx = event.rawX - start[0]
-                            val dy = event.rawY - start[1]
-                            if (kotlin.math.abs(dx) < 8f && kotlin.math.abs(dy) < 8f) {
-                                view.performClick()
-                            }
-                        }
-                        true
-                    }
-                    MotionEvent.ACTION_CANCEL -> true
-                    else -> true
+                    true
                 }
+                else -> true
             }
-
-            box.setOnTouchListener(dragListener)
-            manualBtn?.setOnTouchListener(dragListener)
-            overlayClipBtn?.setOnTouchListener(dragListener)
-        } catch (e: Exception) {
-            overlay = null
-            manualBtn = null
-            overlayClipBtn = null
-            toast("Janela flutuante indisponível. A gravação continuará sem ela.")
         }
     }
 
@@ -901,29 +838,21 @@ class RecorderService : Service() {
 
     private fun createChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val ch = NotificationChannel(
-                CHANNEL,
-                "ReplayClip",
-                NotificationManager.IMPORTANCE_LOW
-            )
-            getSystemService(NotificationManager::class.java).createNotificationChannel(ch)
+            val ch = NotificationChannel(CHANNEL, "ReplayClip", NotificationManager.IMPORTANCE_LOW)
+            (getSystemService(NotificationManager::class.java)).createNotificationChannel(ch)
         }
     }
 
     private fun buildNotification(): Notification {
         val pi = PendingIntent.getService(
-            this,
-            0,
-            Intent(this, RecorderService::class.java),
+            this, 0, Intent(this, RecorderService::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-
-        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
             Notification.Builder(this, CHANNEL)
-        } else {
+        else
             @Suppress("DEPRECATION")
             Notification.Builder(this)
-        }
 
         return builder
             .setContentTitle("Cold Clipador")
@@ -935,13 +864,11 @@ class RecorderService : Service() {
     }
 
     private fun isRemoteActive(): Boolean {
-        return SupabaseControl.currentStatus.equals("active", ignoreCase = true)
+        return SupabaseControl.cachedStatus.equals("active", ignoreCase = true)
     }
 
     private fun toast(msg: String) {
-        ui.post {
-            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
-        }
+        ui.post { Toast.makeText(this, msg, Toast.LENGTH_SHORT).show() }
     }
 
     private fun failed(msg: String) {
@@ -952,48 +879,25 @@ class RecorderService : Service() {
     private fun stopAll(saveManual: Boolean = true) {
         recording = false
         running = false
-
-        if (saveManual) {
-            if (manualActive) {
-                stopManual()
-            }
-        } else {
-            synchronized(muxLock) {
-                manualActive = false
-                manualOn = false
-                closeManualOutput(deleteFile = true)
-            }
-        }
-
         manualActive = false
         manualOn = false
 
+        runCatching {
+            if (saveManual) stopManual() else closeManualOutput(deleteFile = true)
+        }
         removeOverlay()
-
         runCatching { projection?.stop() }
         projection = null
-
         runCatching { display?.release() }
         display = null
-
         synchronized(lock) {
             video.clear()
             audio.clear()
             videoFormat = null
             audioFormat = null
         }
-
         checkingMaintenance = false
-
-        runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                stopForeground(STOP_FOREGROUND_REMOVE)
-            } else {
-                @Suppress("DEPRECATION")
-                stopForeground(true)
-            }
-        }
-
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         stopSelf()
     }
 }
