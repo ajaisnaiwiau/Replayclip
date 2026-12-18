@@ -1,0 +1,1129 @@
+package com.replayclip
+
+import android.annotation.SuppressLint
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.ContentValues
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.graphics.drawable.GradientDrawable
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioPlaybackCaptureConfiguration
+import android.media.AudioRecord
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaCodecList
+import android.media.MediaFormat
+import android.media.MediaMuxer
+import android.media.MediaRecorder
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.Environment
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.ParcelFileDescriptor
+import android.os.SystemClock
+import android.provider.MediaStore
+import android.provider.Settings
+import android.util.DisplayMetrics
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.Surface
+import android.view.View
+import android.view.WindowManager
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
+import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.text.SimpleDateFormat
+import java.util.ArrayDeque
+import java.util.Date
+import java.util.Locale
+import kotlin.math.max
+import kotlin.math.min
+
+/** Um pedaço já codificado (vídeo H.264 ou áudio AAC) guardado no buffer circular. */
+class Sample(val data: ByteArray, val ptsUs: Long, val flags: Int)
+
+private class Snap(
+    val video: List<Sample>,
+    val audio: List<Sample>,
+    val vf: MediaFormat?,
+    val af: MediaFormat?
+)
+
+class RecorderService : Service() {
+
+    companion object {
+        const val ACTION_START = "com.replayclip.START"
+        const val ACTION_STOP = "com.replayclip.STOP"
+        const val ACTION_SAVE = "com.replayclip.SAVE"
+        const val ACTION_REC = "com.replayclip.REC"
+        const val ACTION_REMOTE_BLOCK = "com.replayclip.REMOTE_BLOCK"
+        const val ACTION_REMOTE_REFRESH = "com.replayclip.REMOTE_REFRESH"
+
+        const val EXTRA_CODE = "code"
+        const val EXTRA_DATA = "data"
+        // EXTRA_MIC mantido para compatibilidade com versões anteriores.
+        const val EXTRA_MIC = "mic"
+        const val EXTRA_AUDIO_SOURCE = "audio_source"
+
+        const val AUDIO_INTERNAL = 0
+        const val AUDIO_MIC = 1
+        const val AUDIO_MIX = 2
+
+        const val CHANNEL = "rec"
+        const val CLIP_SECS = 15
+
+        private const val SAMPLE_RATE = 48000
+        private const val MIC_GAIN = 1.5f
+
+        @Volatile var running = false
+        @Volatile var manualOn = false
+        @Volatile var manualStart = 0L
+    }
+
+    @Volatile private var activeFps = 60
+    @Volatile private var activeVideoBitrate = 6_000_000
+    @Volatile private var activeAudioBitrate = 160_000
+
+    private val lock = Any()
+    private val video = ArrayDeque<Sample>()
+    private val audio = ArrayDeque<Sample>()
+    private var videoFormat: MediaFormat? = null
+    private var audioFormat: MediaFormat? = null
+
+    private var projection: MediaProjection? = null
+    private var display: VirtualDisplay? = null
+
+    @Volatile private var recording = false
+    @Volatile private var keepSecs = CLIP_SECS
+    private var stopped = false
+    @Volatile private var checkingMaintenance = false
+
+    private var manualActive = false
+    private var manualPaused = false
+    private var manualPauseStartedUs = 0L
+    private var manualPausedTotalUs = 0L
+    private var manualStartMs = 0L
+
+    private val muxLock = Any()
+    private var manualMux: MediaMuxer? = null
+    private var manualPfd: ParcelFileDescriptor? = null
+    private var manualUri: android.net.Uri? = null
+    private var manualVTrack = -1
+    private var manualATrack = -1
+    private var manualBase = -1L
+
+    private var overlay: View? = null
+    private var overlayTab: TextView? = null
+    private var overlayParams: WindowManager.LayoutParams? = null
+    private var overlayCollapsed = false
+    private var overlayRightEdge = false
+    private var dragStartX = 0f
+    private var dragStartY = 0f
+    private var dragInitialX = 0
+    private var dragInitialY = 0
+    private var dragMoved = false
+    private var manualBtn: TextView? = null
+    private var manualPauseBtn: TextView? = null
+    private var manualStopBtn: TextView? = null
+    private var overlayClipBtn: TextView? = null
+    private val manualPending = ArrayList<Pair<Sample, Boolean>>()
+
+    private val ui = Handler(Looper.getMainLooper())
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_START -> {
+                if (running || checkingMaintenance) return START_NOT_STICKY
+
+                createChannel()
+                goForeground()
+
+                val code = intent.getIntExtra(EXTRA_CODE, 0)
+                @Suppress("DEPRECATION")
+                val data = intent.getParcelableExtra<Intent>(EXTRA_DATA)
+                val audioSource = intent.getIntExtra(
+                    EXTRA_AUDIO_SOURCE,
+                    if (intent.getBooleanExtra(EXTRA_MIC, false)) AUDIO_MIX else AUDIO_INTERNAL
+                )
+
+                if (data == null) {
+                    toast("Dados da captura não encontrados. Tente novamente.")
+                    stopAll()
+                    return START_NOT_STICKY
+                }
+
+                checkingMaintenance = true
+                SupabaseControl.getStatus { status ->
+                    checkingMaintenance = false
+
+                    if (status.equals("active", ignoreCase = true)) {
+                        try {
+                            begin(code, data, audioSource)
+                        } catch (e: Exception) {
+                            toast("Falha ao iniciar: ${e.message}")
+                            stopAll()
+                        }
+                    } else if (status.equals("maintenance", ignoreCase = true)) {
+                        toast("ReplayClip em manutenção. Tente novamente mais tarde.")
+                        stopAll()
+                    } else {
+                        toast("Não foi possível verificar a liberação. Verifique sua internet e tente novamente.")
+                        stopAll()
+                    }
+                }
+            }
+
+            ACTION_SAVE -> {
+                if (running && isRemoteActive()) {
+                    toast("Salvando clipe dos últimos ${CLIP_SECS}s…")
+                    saveClip(CLIP_SECS)
+                } else {
+                    toast("Função bloqueada pelo servidor.")
+                }
+            }
+
+            ACTION_REC -> {
+                if (running && isRemoteActive()) toggleManual()
+                else toast("Função bloqueada pelo servidor.")
+            }
+
+            ACTION_REMOTE_BLOCK -> {
+                if (running) {
+                    toast("Acesso desativado pelo servidor. Todas as gravações foram interrompidas.")
+                    stopAll(saveManual = false)
+                }
+            }
+
+            ACTION_REMOTE_REFRESH -> updateOverlay()
+            ACTION_STOP -> stopAll()
+        }
+        return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        checkingMaintenance = false
+        stopAll()
+        super.onDestroy()
+    }
+
+    // ------------------------------------------------------------------ início
+
+    private fun begin(code: Int, data: Intent, audioSource: Int) {
+        val mpm = getSystemService(MediaProjectionManager::class.java)
+        val p = mpm.getMediaProjection(code, data)
+            ?: throw IllegalStateException("permissão de captura negada")
+
+        p.registerCallback(object : MediaProjection.Callback() {
+            override fun onStop() {
+                ui.post {
+                    toast("Captura de tela encerrada.")
+                    stopAll()
+                }
+            }
+        }, ui)
+        projection = p
+
+        @Suppress("DEPRECATION")
+        val dm = DisplayMetrics().also {
+            (getSystemService(WINDOW_SERVICE) as WindowManager).defaultDisplay.getRealMetrics(it)
+        }
+
+        // Preferências escolhidas na tela; aplicadas ao iniciar cada sessão.
+        val prefs = getSharedPreferences("prefs", MODE_PRIVATE)
+        activeFps = prefs.getInt("video_fps", 60).coerceIn(15, 60)
+        activeVideoBitrate = prefs.getInt("video_bitrate_kbps", 6000).coerceIn(2000, 8000) * 1000
+        activeAudioBitrate = prefs.getInt("audio_bitrate_kbps", 160).coerceIn(64, 256) * 1000
+        val maxSide = when (prefs.getInt("video_resolution", 1080)) {
+            480 -> 854
+            720 -> 1280
+            else -> 1920
+        }
+
+        // Nunca amplia acima da resolução nativa da tela/captura.
+        val scale = min(1f, maxSide.toFloat() / max(dm.widthPixels, dm.heightPixels))
+        val w = (((dm.widthPixels * scale).toInt() / 16) * 16).coerceAtLeast(16)
+        val h = (((dm.heightPixels * scale).toInt() / 16) * 16).coerceAtLeast(16)
+
+        val enc = createVideoEncoder(w, h)
+        val surface = enc.createInputSurface()
+        enc.start()
+
+        display = p.createVirtualDisplay(
+            "replayclip", w, h, dm.densityDpi,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, surface, null, null
+        )
+
+        recording = true
+        Thread({ videoLoop(enc, surface) }, "rc-video").start()
+        Thread({ audioLoop(p, audioSource) }, "rc-audio").start()
+
+        addOverlay()
+        running = true
+    }
+
+    private fun buildVideoFormat(w: Int, h: Int, high: Boolean, vbr: Boolean): MediaFormat =
+        MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+            setInteger(MediaFormat.KEY_BIT_RATE, activeVideoBitrate)
+            setInteger(MediaFormat.KEY_FRAME_RATE, activeFps)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+            // Dicas ao codec para priorizar a taxa de quadros selecionada.
+            // Se o fabricante não aceitar alguma chave, a gravação continua normalmente.
+            runCatching { setInteger(MediaFormat.KEY_PRIORITY, 0) }
+            runCatching { setInteger(MediaFormat.KEY_OPERATING_RATE, activeFps) }
+            if (vbr) setInteger(
+                MediaFormat.KEY_BITRATE_MODE,
+                MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
+            )
+            if (high) setInteger(
+                MediaFormat.KEY_PROFILE,
+                MediaCodecInfo.CodecProfileLevel.AVCProfileHigh
+            )
+            setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 1_000_000L / activeFps)
+        }
+
+    /** Procura um encoder H.264 por hardware. */
+    private fun hardwareAvcEncoder(w: Int, h: Int): MediaCodec? = runCatching {
+        val mime = MediaFormat.MIMETYPE_VIDEO_AVC
+        val candidates = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter { ci ->
+            ci.isEncoder && ci.supportedTypes.any { it.equals(mime, ignoreCase = true) } &&
+                if (Build.VERSION.SDK_INT >= 29) ci.isHardwareAccelerated && !ci.isSoftwareOnly
+                else !ci.name.startsWith("OMX.google.") && !ci.name.startsWith("c2.android.")
+        }
+
+        // Prioriza encoder de hardware que declare suporte à resolução e FPS selecionados.
+        val suitable = candidates.firstOrNull { ci ->
+            runCatching {
+                ci.getCapabilitiesForType(mime).videoCapabilities
+                    ?.areSizeAndRateSupported(w, h, activeFps.toDouble()) == true
+            }.getOrDefault(false)
+        }
+        (suitable ?: candidates.firstOrNull())?.let { MediaCodec.createByCodecName(it.name) }
+    }.getOrNull()
+
+    private fun newEncoder(w: Int, h: Int): MediaCodec =
+        hardwareAvcEncoder(w, h) ?: MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+
+    private fun createVideoEncoder(w: Int, h: Int): MediaCodec {
+        val mime = MediaFormat.MIMETYPE_VIDEO_AVC
+        var enc = newEncoder(w, h)
+        val vbr = runCatching {
+            enc.codecInfo.getCapabilitiesForType(mime).encoderCapabilities
+                .isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
+        }.getOrDefault(false)
+
+        try {
+            enc.configure(
+                buildVideoFormat(w, h, true, vbr),
+                null,
+                null,
+                MediaCodec.CONFIGURE_FLAG_ENCODE
+            )
+        } catch (e: Exception) {
+            runCatching { enc.release() }
+            enc = newEncoder(w, h)
+            try {
+                enc.configure(
+                    buildVideoFormat(w, h, false, vbr),
+                    null,
+                    null,
+                    MediaCodec.CONFIGURE_FLAG_ENCODE
+                )
+            } catch (e2: Exception) {
+                runCatching { enc.release() }
+                enc = MediaCodec.createEncoderByType(mime)
+                enc.configure(
+                    buildVideoFormat(w, h, false, vbr),
+                    null,
+                    null,
+                    MediaCodec.CONFIGURE_FLAG_ENCODE
+                )
+            }
+        }
+        return enc
+    }
+
+    private fun goForeground() {
+        var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+        if (Build.VERSION.SDK_INT >= 30 &&
+            checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        ) {
+            type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(1, buildNotification(), type)
+        } else {
+            startForeground(1, buildNotification())
+        }
+    }
+
+    // ------------------------------------------------------------ codificação
+
+    private fun addSample(q: ArrayDeque<Sample>, s: Sample) {
+        synchronized(lock) {
+            q.addLast(s)
+            val keepUs = (keepSecs + 3) * 1_000_000L
+            while (q.size > 1 && s.ptsUs - q.peekFirst()!!.ptsUs > keepUs) {
+                q.pollFirst()
+            }
+        }
+        writeManual(s, q === video)
+    }
+
+    private fun writeManual(s: Sample, isVideo: Boolean) {
+        synchronized(muxLock) {
+            if (!manualActive || manualPaused || !manualOn || (manualMux == null && manualPfd == null)) return
+
+            if (manualBase < 0) {
+                if (!isVideo || (s.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) == 0) return
+                manualBase = s.ptsUs
+            }
+            if (s.ptsUs < manualBase) return
+
+            val mux = manualMux
+            if (mux == null) {
+                manualPending.add(s to isVideo)
+                val formats = synchronized(lock) { videoFormat to audioFormat }
+                val vf = formats.first ?: return
+                val af = formats.second
+                if (af == null && SystemClock.elapsedRealtime() - manualStartMs < 2500L) return
+
+                try {
+                    val m = manualPfd ?: return
+                    val out = MediaMuxer(m.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+                    manualVTrack = out.addTrack(vf)
+                    manualATrack = if (af != null) out.addTrack(af) else -1
+                    out.start()
+                    manualMux = out
+
+                    val pending = manualPending.sortedBy { it.first.ptsUs }
+                    manualPending.clear()
+                    for ((sample, videoSample) in pending) {
+                        writeManualSample(out, sample, videoSample)
+                    }
+                } catch (e: Exception) {
+                    manualPending.clear()
+                    ui.post { toast("Erro ao preparar gravação manual: ${e.message}") }
+                    closeManualOutput(deleteFile = true)
+                    manualActive = false
+                    manualOn = false
+                }
+                return
+            }
+
+            writeManualSample(mux, s, isVideo)
+        }
+    }
+
+    private fun writeManualSample(mux: MediaMuxer, s: Sample, isVideo: Boolean) {
+        val track = if (isVideo) manualVTrack else manualATrack
+        if (track < 0 || s.ptsUs < manualBase) return
+
+        val bi = MediaCodec.BufferInfo()
+        val adjustedPts = s.ptsUs - manualBase - manualPausedTotalUs
+        if (adjustedPts < 0) return
+        bi.set(0, s.data.size, adjustedPts, s.flags)
+        runCatching { mux.writeSampleData(track, ByteBuffer.wrap(s.data), bi) }
+    }
+
+    private fun closeManualOutput(deleteFile: Boolean) {
+        runCatching { manualMux?.stop() }
+        runCatching { manualMux?.release() }
+        runCatching { manualPfd?.close() }
+
+        if (deleteFile) {
+            manualUri?.let { runCatching { contentResolver.delete(it, null, null) } }
+        }
+
+        manualMux = null
+        manualPfd = null
+        manualUri = null
+        manualVTrack = -1
+        manualATrack = -1
+        manualBase = -1L
+        manualPending.clear()
+    }
+
+    private fun drain(
+        enc: MediaCodec,
+        info: MediaCodec.BufferInfo,
+        q: ArrayDeque<Sample>,
+        isVideo: Boolean,
+        timeoutUs: Long
+    ) {
+        while (true) {
+            val i = enc.dequeueOutputBuffer(info, timeoutUs)
+            if (i == MediaCodec.INFO_TRY_AGAIN_LATER) return
+
+            if (i == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                synchronized(lock) {
+                    if (isVideo) videoFormat = enc.outputFormat else audioFormat = enc.outputFormat
+                }
+                continue
+            }
+
+            if (i >= 0) {
+                val buf = enc.getOutputBuffer(i)
+                val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+
+                if (buf != null && info.size > 0 && !isConfig) {
+                    val bytes = ByteArray(info.size)
+                    buf.position(info.offset)
+                    buf.limit(info.offset + info.size)
+                    buf.get(bytes)
+                    addSample(q, Sample(bytes, info.presentationTimeUs, info.flags))
+                }
+
+                enc.releaseOutputBuffer(i, false)
+            }
+        }
+    }
+
+    private fun videoLoop(enc: MediaCodec, surface: Surface) {
+        // Prioridade moderada para a thread que esvazia a fila do encoder de vídeo.
+        runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY) }
+        val info = MediaCodec.BufferInfo()
+        try {
+            while (recording) {
+                drain(enc, info, video, true, 10_000)
+            }
+        } catch (e: Exception) {
+            if (recording) failed("Erro no vídeo: ${e.message}")
+        } finally {
+            runCatching { enc.stop() }
+            runCatching { enc.release() }
+            runCatching { surface.release() }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun audioLoop(p: MediaProjection, audioSource: Int) {
+        var sysRec: AudioRecord? = null
+        var micRec: AudioRecord? = null
+        var enc: MediaCodec? = null
+
+        try {
+            val fmt = AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(SAMPLE_RATE)
+                .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                .build()
+
+            val minBuf = AudioRecord.getMinBufferSize(
+                SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            )
+            val bufBytes = max(minBuf, 4096) * 4
+
+            if (audioSource == AUDIO_INTERNAL || audioSource == AUDIO_MIX) {
+            try {
+                val cfg = AudioPlaybackCaptureConfiguration.Builder(p)
+                    .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                    .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                    .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                    .build()
+
+                val r = AudioRecord.Builder()
+                    .setAudioFormat(fmt)
+                    .setBufferSizeInBytes(bufBytes)
+                    .setAudioPlaybackCaptureConfig(cfg)
+                    .build()
+
+                if (r.state == AudioRecord.STATE_INITIALIZED) sysRec = r else r.release()
+            } catch (ex: Exception) {
+                // Captura de áudio interno é opcional.
+            }
+            }
+
+            if (audioSource == AUDIO_MIC || audioSource == AUDIO_MIX) {
+                val sources = intArrayOf(
+                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                    MediaRecorder.AudioSource.MIC
+                )
+
+                for (src in sources) {
+                    try {
+                        val r = AudioRecord.Builder()
+                            .setAudioSource(src)
+                            .setAudioFormat(fmt)
+                            .setBufferSizeInBytes(bufBytes)
+                            .build()
+
+                        if (r.state == AudioRecord.STATE_INITIALIZED) {
+                            micRec = r
+                            break
+                        } else {
+                            r.release()
+                        }
+                    } catch (ex: Exception) {
+                        // Tenta a próxima fonte de microfone.
+                    }
+                }
+            }
+
+            val s = sysRec
+            val m = micRec
+            if (s == null && m == null) return
+
+            val af = MediaFormat.createAudioFormat(
+                MediaFormat.MIMETYPE_AUDIO_AAC,
+                SAMPLE_RATE,
+                1
+            ).apply {
+                setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+                setInteger(MediaFormat.KEY_BIT_RATE, activeAudioBitrate)
+                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384)
+            }
+
+            val e = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+            e.configure(af, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            e.start()
+            enc = e
+
+            s?.startRecording()
+            m?.startRecording()
+
+            val a = ShortArray(2048)
+            val b = ShortArray(2048)
+            val info = MediaCodec.BufferInfo()
+
+            while (recording) {
+                val n: Int
+                if (s != null) {
+                    n = s.read(a, 0, a.size)
+                    if (n > 0 && m != null) {
+                        val k = max(m.read(b, 0, n), 0)
+                        for (i in 0 until n) {
+                            val mv = if (i < k) (b[i] * MIC_GAIN).toInt() else 0
+                            a[i] = (a[i] + mv).coerceIn(-32768, 32767).toShort()
+                        }
+                    }
+                } else {
+                    n = m!!.read(a, 0, a.size)
+                    for (i in 0 until max(n, 0)) {
+                        a[i] = (a[i] * MIC_GAIN).toInt().coerceIn(-32768, 32767).toShort()
+                    }
+                }
+                if (n < 0) break
+                if (n == 0) continue
+
+                val idx = e.dequeueInputBuffer(10_000)
+                if (idx >= 0) {
+                    val ib = e.getInputBuffer(idx)!!
+                    ib.clear()
+                    ib.order(ByteOrder.LITTLE_ENDIAN)
+                    ib.asShortBuffer().put(a, 0, n)
+                    val pts = System.nanoTime() / 1000 - n * 1_000_000L / SAMPLE_RATE
+                    e.queueInputBuffer(idx, 0, n * 2, pts, 0)
+                }
+                drain(e, info, audio, false, 0)
+            }
+        } catch (e: Exception) {
+            // áudio é extra: se falhar, o vídeo continua
+        } finally {
+            runCatching { sysRec?.stop() }
+            runCatching { sysRec?.release() }
+            runCatching { micRec?.stop() }
+            runCatching { micRec?.release() }
+            runCatching { enc?.stop() }
+            runCatching { enc?.release() }
+        }
+    }
+
+    // ------------------------------------------------------------------ salvar
+
+    private fun saveClip(secs: Int) {
+        val snap = synchronized(lock) {
+            Snap(ArrayList(video), ArrayList(audio), videoFormat, audioFormat)
+        }
+        if (snap.video.isEmpty() || snap.vf == null) {
+            toast("Ainda não há vídeo gravado. Tente de novo em alguns segundos.")
+            return
+        }
+        Thread({ writeClip(snap, secs) }, "rc-save").start()
+    }
+
+    private fun writeClip(s: Snap, secs: Int) {
+        var uri: android.net.Uri? = null
+        try {
+            val vf = s.vf ?: return
+            fun isKey(x: Sample) = (x.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+
+            val endPts = s.video.last().ptsUs
+            val wanted = endPts - secs * 1_000_000L
+            val first = s.video.lastOrNull { it.ptsUs <= wanted && isKey(it) }
+                ?: s.video.firstOrNull { isKey(it) }
+            if (first == null) {
+                toast("Sem quadro-chave ainda. Tente de novo.")
+                return
+            }
+            val base = first.ptsUs
+            val vl = s.video.filter { it.ptsUs >= base }
+            val af = s.af
+            val al = if (af != null) s.audio.filter { it.ptsUs >= base } else emptyList()
+
+            val name = "ReplayClip_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())}.mp4"
+            val values = ContentValues().apply {
+                put(MediaStore.Video.Media.DISPLAY_NAME, name)
+                put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                if (Build.VERSION.SDK_INT >= 29) {
+                    put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/ReplayClip")
+                }
+            }
+
+            val resolver = contentResolver
+            uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+                ?: throw IOException("Não consegui criar o arquivo")
+
+            val pfd = resolver.openFileDescriptor(uri, "w")
+                ?: throw IOException("Não consegui abrir o arquivo")
+            val mux = MediaMuxer(pfd.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+
+            var vTrack = -1
+            var aTrack = -1
+            if (vl.isNotEmpty()) vTrack = mux.addTrack(vf)
+            if (al.isNotEmpty() && af != null) aTrack = mux.addTrack(af)
+            mux.start()
+
+            val bi = MediaCodec.BufferInfo()
+            for (sm in vl) {
+                bi.set(0, sm.data.size, sm.ptsUs - base, sm.flags)
+                mux.writeSampleData(vTrack, ByteBuffer.wrap(sm.data), bi)
+            }
+            for (sm in al) {
+                bi.set(0, sm.data.size, sm.ptsUs - base, sm.flags)
+                mux.writeSampleData(aTrack, ByteBuffer.wrap(sm.data), bi)
+            }
+
+            runCatching { mux.stop() }
+            runCatching { mux.release() }
+            runCatching { pfd.close() }
+
+            ui.post { toast("Clipe salvo! 🎬") }
+        } catch (e: Exception) {
+            uri?.let { runCatching { contentResolver.delete(it, null, null) } }
+            ui.post { toast("Erro ao salvar: ${e.message}") }
+        }
+    }
+
+    // ------------------------------------------------------------ gravação manual
+
+    private fun toggleManual() {
+        if (manualActive) {
+            stopManual()
+        } else {
+            startManual()
+        }
+    }
+
+    private fun startManual() {
+        synchronized(muxLock) {
+            if (manualActive) return
+            try {
+                val name = "Manual_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())}.mp4"
+                val values = ContentValues().apply {
+                    put(MediaStore.Video.Media.DISPLAY_NAME, name)
+                    put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                    if (Build.VERSION.SDK_INT >= 29) {
+                        put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/ReplayClip")
+                    }
+                }
+                val uri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+                    ?: throw IOException("Não criou arquivo")
+                val pfd = contentResolver.openFileDescriptor(uri, "w")
+                    ?: throw IOException("Não abriu arquivo")
+
+                manualUri = uri
+                manualPfd = pfd
+                manualMux = null
+                manualVTrack = -1
+                manualATrack = -1
+                manualBase = -1L
+                manualPending.clear()
+                manualActive = true
+                manualPaused = false
+                manualPauseStartedUs = 0L
+                manualPausedTotalUs = 0L
+                manualOn = true
+                manualStartMs = SystemClock.elapsedRealtime()
+
+                ui.post {
+                    toast("Gravação manual ligada 🔴")
+                    updateOverlay()
+                }
+            } catch (e: Exception) {
+                runCatching { manualPfd?.close() }
+                manualPfd = null
+                manualUri = null
+                manualMux = null
+                manualActive = false
+                manualPaused = false
+                manualPauseStartedUs = 0L
+                manualPausedTotalUs = 0L
+                manualOn = false
+                ui.post { toast("Erro ao iniciar: ${e.message}") }
+            }
+        }
+    }
+
+    private fun toggleManualPause() {
+        synchronized(muxLock) {
+            if (!manualActive) return
+            if (!manualPaused) {
+                manualPaused = true
+                manualOn = false
+                manualPauseStartedUs = System.nanoTime() / 1000L
+                toast("Gravação pausada ⏸️")
+            } else {
+                val nowUs = System.nanoTime() / 1000L
+                if (manualPauseStartedUs > 0L) {
+                    manualPausedTotalUs += (nowUs - manualPauseStartedUs).coerceAtLeast(0L)
+                }
+                manualPauseStartedUs = 0L
+                manualPaused = false
+                manualOn = true
+                toast("Gravação continuando 🔴")
+            }
+            updateOverlay()
+        }
+    }
+
+    private fun stopManual() {
+        synchronized(muxLock) {
+            if (!manualActive) return
+            manualActive = false
+            manualPaused = false
+            manualPauseStartedUs = 0L
+            manualOn = false
+            try {
+                closeManualOutput(deleteFile = false)
+                ui.post { toast("Gravação manual salva! 🎬") }
+            } catch (e: Exception) {
+                closeManualOutput(deleteFile = true)
+                ui.post { toast("Erro ao parar: ${e.message}") }
+            } finally {
+                manualActive = false
+                manualPaused = false
+                manualPauseStartedUs = 0L
+                manualPausedTotalUs = 0L
+                manualOn = false
+                updateOverlay()
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ overlay
+
+    private fun addOverlay() {
+        if (overlay != null) return
+        val wm = getSystemService(WINDOW_SERVICE) as WindowManager
+        val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        else
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_SYSTEM_ALERT
+
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            type,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = 16
+            y = 120
+        }
+
+        val box = LinearLayout(this).apply {
+            // REC/PAUSAR/PARAR ficam na primeira linha; CLIPAR na segunda.
+            orientation = LinearLayout.VERTICAL
+            setPadding(12, 10, 12, 10)
+            background = GradientDrawable().apply {
+                setColor(Color.argb(180, 0, 0, 0))
+                cornerRadius = 24f
+            }
+        }
+
+        val firstRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        manualBtn = TextView(this).apply {
+            text = "● REC"
+            setTextColor(Color.WHITE)
+            textSize = 12f
+            setPadding(8, 4, 8, 4)
+        }
+
+        manualPauseBtn = TextView(this).apply {
+            text = "⏸ PAUSAR"
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            setPadding(8, 4, 8, 4)
+            visibility = View.GONE
+        }
+
+        manualStopBtn = TextView(this).apply {
+            text = "■ PARAR"
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            setPadding(8, 4, 8, 4)
+            visibility = View.GONE
+        }
+
+        overlayClipBtn = TextView(this).apply {
+            text = "CLIPAR 15 SEGUNDOS"
+            setTextColor(Color.WHITE)
+            textSize = 11f
+            setPadding(8, 4, 8, 4)
+        }
+
+        firstRow.addView(manualBtn)
+        firstRow.addView(manualPauseBtn)
+        firstRow.addView(manualStopBtn)
+        box.addView(firstRow)
+        box.addView(overlayClipBtn)
+        overlay = box
+        overlayParams = params
+        wm.addView(box, params)
+
+        // Arraste qualquer parte dos controles para mudar a barra de posição.
+        val dragTouchListener = View.OnTouchListener { touchedView, event ->
+            val lp = overlayParams ?: return@OnTouchListener false
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    dragStartX = event.rawX
+                    dragStartY = event.rawY
+                    dragInitialX = lp.x
+                    dragInitialY = lp.y
+                    dragMoved = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = (event.rawX - dragStartX).toInt()
+                    val dy = (event.rawY - dragStartY).toInt()
+                    if (kotlin.math.abs(dx) > 6 || kotlin.math.abs(dy) > 6) {
+                        dragMoved = true
+                    }
+                    if (dragMoved) {
+                        // Permite arrastar livremente, inclusive parcialmente ou totalmente
+                        // para fora da tela, sem prender o controle nas bordas.
+                        lp.x = dragInitialX + dx
+                        lp.y = dragInitialY + dy
+                        runCatching { wm.updateViewLayout(box, lp) }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (dragMoved) {
+                        // Mantém a posição exata escolhida pelo usuário.
+                        runCatching { wm.updateViewLayout(box, lp) }
+                    } else if (touchedView !== box) {
+                        touchedView.performClick()
+                    }
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> true
+                else -> false
+            }
+        }
+        box.setOnTouchListener(dragTouchListener)
+        manualBtn?.setOnTouchListener(dragTouchListener)
+        manualPauseBtn?.setOnTouchListener(dragTouchListener)
+        manualStopBtn?.setOnTouchListener(dragTouchListener)
+        overlayClipBtn?.setOnTouchListener(dragTouchListener)
+
+        manualBtn?.setOnClickListener {
+            if (running && isRemoteActive()) toggleManual()
+            else toast("Função bloqueada pelo servidor.")
+        }
+        manualPauseBtn?.setOnClickListener {
+            if (running && isRemoteActive()) toggleManualPause()
+            else toast("Função bloqueada pelo servidor.")
+        }
+        manualStopBtn?.setOnClickListener {
+            if (running && isRemoteActive()) stopManual()
+            else toast("Função bloqueada pelo servidor.")
+        }
+        overlayClipBtn?.setOnClickListener {
+            if (running && isRemoteActive()) saveClip(CLIP_SECS)
+            else toast("Função bloqueada pelo servidor.")
+        }
+    }
+
+    private fun dp(value: Int): Int =
+        (value * resources.displayMetrics.density).toInt()
+
+    // Recolhe a barra na lateral, deixando uma pequena aba para reabrir.
+    private fun collapseOverlay() {
+        if (overlayCollapsed || overlay == null) return
+        val wm = getSystemService(WINDOW_SERVICE) as WindowManager
+        val lp = overlayParams ?: return
+        val tab = TextView(this).apply {
+            text = if (overlayRightEdge) "‹" else "›"
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            textSize = 20f
+            setPadding(0, 8, 0, 8)
+            background = GradientDrawable().apply {
+                setColor(Color.argb(210, 0, 0, 0))
+                cornerRadius = 18f
+            }
+            setOnClickListener { expandOverlay() }
+        }
+        runCatching { wm.removeView(overlay) }
+        lp.width = dp(22)
+        lp.height = dp(68)
+        lp.x = if (overlayRightEdge) {
+            (resources.displayMetrics.widthPixels - lp.width).coerceAtLeast(0)
+        } else {
+            0
+        }
+        overlayTab = tab
+        overlayCollapsed = true
+        runCatching { wm.addView(tab, lp) }
+    }
+
+    private fun expandOverlay() {
+        if (!overlayCollapsed || overlay == null) return
+        val wm = getSystemService(WINDOW_SERVICE) as WindowManager
+        val lp = overlayParams ?: return
+        runCatching { overlayTab?.let { wm.removeView(it) } }
+        lp.width = WindowManager.LayoutParams.WRAP_CONTENT
+        lp.height = WindowManager.LayoutParams.WRAP_CONTENT
+        lp.x = if (overlayRightEdge) {
+            (resources.displayMetrics.widthPixels - dp(190)).coerceAtLeast(0)
+        } else {
+            0
+        }
+        overlayCollapsed = false
+        overlayTab = null
+        runCatching { overlay?.let { wm.addView(it, lp) } }
+    }
+
+    private fun updateOverlay() {
+        ui.post {
+            // Antes de iniciar, mostra somente REC. Durante a gravação,
+            // REC é substituído por PAUSAR/CONTINUAR e PARAR na mesma linha.
+            manualBtn?.text = "● REC"
+            manualBtn?.visibility = if (manualActive) View.GONE else View.VISIBLE
+            manualPauseBtn?.visibility = if (manualActive) View.VISIBLE else View.GONE
+            manualStopBtn?.visibility = if (manualActive) View.VISIBLE else View.GONE
+            manualPauseBtn?.text = if (manualPaused) "▶ CONTINUAR" else "⏸ PAUSAR"
+            val enabled = isRemoteActive()
+            manualBtn?.alpha = if (enabled) 1f else 0.4f
+            manualPauseBtn?.alpha = if (enabled) 1f else 0.4f
+            manualStopBtn?.alpha = if (enabled) 1f else 0.4f
+            overlayClipBtn?.alpha = if (enabled) 1f else 0.4f
+        }
+    }
+
+    private fun removeOverlay() {
+        runCatching {
+            val wm = getSystemService(WINDOW_SERVICE) as WindowManager
+            overlay?.let { wm.removeView(it) }
+            overlayTab?.let { wm.removeView(it) }
+        }
+        overlay = null
+        overlayTab = null
+        overlayParams = null
+        overlayCollapsed = false
+        manualBtn = null
+        manualPauseBtn = null
+        manualStopBtn = null
+        overlayClipBtn = null
+    }
+
+    // ------------------------------------------------------------------ notificação
+
+    private fun createChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val ch = NotificationChannel(CHANNEL, "ReplayClip", NotificationManager.IMPORTANCE_LOW)
+            (getSystemService(NotificationManager::class.java)).createNotificationChannel(ch)
+        }
+    }
+
+    private fun buildNotification(): Notification {
+        val pi = PendingIntent.getService(
+            this, 0, Intent(this, RecorderService::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+            Notification.Builder(this, CHANNEL)
+        else
+            @Suppress("DEPRECATION")
+            Notification.Builder(this)
+
+        return builder
+            .setContentTitle("Cold Clipador")
+            .setContentText("Gravando com as configurações selecionadas…")
+            .setSmallIcon(android.R.drawable.presence_video_online)
+            .setContentIntent(pi)
+            .setOngoing(true)
+            .build()
+    }
+
+    private fun isRemoteActive(): Boolean {
+        return SupabaseControl.currentStatus.equals("active", ignoreCase = true)
+    }
+
+    private fun toast(msg: String) {
+        ui.post { Toast.makeText(this, msg, Toast.LENGTH_SHORT).show() }
+    }
+
+    private fun failed(msg: String) {
+        ui.post { toast(msg) }
+        stopAll()
+    }
+
+    private fun stopAll(saveManual: Boolean = true) {
+        recording = false
+        running = false
+
+        runCatching {
+            if (saveManual) stopManual() else {
+                manualActive = false
+                manualPaused = false
+                manualOn = false
+                closeManualOutput(deleteFile = true)
+            }
+        }
+        removeOverlay()
+        runCatching { projection?.stop() }
+        projection = null
+        runCatching { display?.release() }
+        display = null
+        synchronized(lock) {
+            video.clear()
+            audio.clear()
+            videoFormat = null
+            audioFormat = null
+        }
+        checkingMaintenance = false
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        stopSelf()
+    }
+}
