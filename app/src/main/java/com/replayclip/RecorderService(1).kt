@@ -906,7 +906,7 @@ class RecorderService : Service() {
         }
 
         overlayClipBtn = TextView(this).apply {
-            text = "CLIPAR 15 SEGUNDOS"
+            text = "CLIPAR 30 SEGUNDOS"
             setTextColor(Color.WHITE)
             textSize = 11f
             setPadding(8, 4, 8, 4)
