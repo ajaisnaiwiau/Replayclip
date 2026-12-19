@@ -229,6 +229,13 @@ Resolução: ${RecorderService.displayResolution}p"""
     }
 
     private fun onStartClick() {
+        // Sem essa permissão, addOverlay podia lançar SecurityException e
+        // interromper toda a inicialização do gravador. Peça antes de capturar.
+        if (!Settings.canDrawOverlays(this)) {
+            Toast.makeText(this, "Ative 'Permitir sobreposição' para usar a bolinha flutuante e depois toque em Começar a gravar.", Toast.LENGTH_LONG).show()
+            startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+            return
+        }
         val need = missingPerms()
         if (need.isNotEmpty()) { requestPermissions(need, 2); return }
         askCapture()
