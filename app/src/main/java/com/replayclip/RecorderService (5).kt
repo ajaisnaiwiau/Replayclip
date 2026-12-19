@@ -495,7 +495,7 @@ class RecorderService : Service() {
 
     private fun writeManual(s: Sample, isVideo: Boolean) {
         synchronized(muxLock) {
-            if (!manualActive || manualPaused || !manualOn || (manualMux == null && manualPfd == null)) return
+            if (!manualActive || manualPaused || (manualMux == null && manualPfd == null)) return
 
             if (manualBase < 0) {
                 if (!isVideo || (s.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) == 0) return
@@ -1029,17 +1029,21 @@ class RecorderService : Service() {
     private fun stopManual() {
         synchronized(muxLock) {
             if (!manualActive) return
-            manualActive = false
+            // Para de aceitar novos samples, mas deixa os já enfileirados terminarem.
+            manualOn = false
             manualPaused = false
             manualPauseStartedUs = 0L
-            manualOn = false
 
-            // O trabalho de gravação é serializado: ao finalizar na mesma fila,
-            // todos os samples já enfileirados são processados antes de fechar o MP4.
             runCatching {
                 writer.execute {
                     val saved = synchronized(muxLock) {
-                        closeManualOutput(deleteFile = false)
+                        val result = closeManualOutput(deleteFile = false)
+                        manualActive = false
+                        manualOn = false
+                        manualPaused = false
+                        manualPauseStartedUs = 0L
+                        manualPausedTotalUs = 0L
+                        result
                     }
                     ui.post {
                         toast(if (saved) "Gravação manual salva em Filmes/ReplayClip 🎬"
@@ -1049,18 +1053,17 @@ class RecorderService : Service() {
                 }
             }.onFailure {
                 val saved = closeManualOutput(deleteFile = false)
+                manualActive = false
+                manualOn = false
+                manualPaused = false
+                manualPauseStartedUs = 0L
+                manualPausedTotalUs = 0L
                 ui.post {
                     toast(if (saved) "Gravação manual salva em Filmes/ReplayClip 🎬"
                           else "Gravação muito curta: nenhum vídeo foi salvo.")
                     updateOverlay()
                 }
             }
-
-            manualActive = false
-            manualPaused = false
-            manualPauseStartedUs = 0L
-            manualPausedTotalUs = 0L
-            manualOn = false
         }
     }
 
