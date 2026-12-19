@@ -895,6 +895,7 @@ class RecorderService : Service() {
                 put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
                 if (Build.VERSION.SDK_INT >= 29) {
                     put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/ReplayClip")
+                    put(MediaStore.Video.Media.IS_PENDING, 1)
                 }
             }
 
@@ -906,17 +907,15 @@ class RecorderService : Service() {
                 ?: throw IOException("Não consegui abrir o arquivo")
             var mux: MediaMuxer? = null
             var muxStarted = false
+            var muxStopped = false
             try {
                 mux = MediaMuxer(pfd.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-
                 val vTrack = if (vl.isNotEmpty()) mux.addTrack(vf) else -1
                 val aTrack = if (al.isNotEmpty() && af != null) mux.addTrack(af) else -1
                 if (vTrack < 0) throw IOException("O clipe não contém faixa de vídeo")
                 mux.start()
                 muxStarted = true
 
-                // Intercala as faixas por timestamp. Isso evita escrever todo o vídeo
-                // antes do áudio e mantém a linha do tempo do MP4 coerente.
                 val samples = ArrayList<Pair<Sample, Int>>(vl.size + al.size)
                 for (sm in vl) samples.add(sm to vTrack)
                 if (aTrack >= 0) for (sm in al) samples.add(sm to aTrack)
@@ -929,14 +928,25 @@ class RecorderService : Service() {
                     bi.set(0, sm.data.size, pts, sm.flags)
                     mux.writeSampleData(track, ByteBuffer.wrap(sm.data), bi)
                 }
+                mux.stop()
+                muxStopped = true
             } finally {
-                if (muxStarted) runCatching { mux?.stop() }
+                if (!muxStopped && muxStarted) runCatching { mux?.stop() }
                 runCatching { mux?.release() }
                 runCatching { pfd.close() }
             }
 
+            if (Build.VERSION.SDK_INT >= 29) {
+                val published = ContentValues().apply {
+                    put(MediaStore.Video.Media.IS_PENDING, 0)
+                }
+                if (resolver.update(uri, published, null, null) <= 0) {
+                    throw IOException("O vídeo foi criado, mas não consegui publicá-lo na galeria")
+                }
+            }
+
             val stats = takeFrameStats()
-            ui.post { toast(if (stats != null) "Clipe salvo! 🎬\n$stats" else "Clipe salvo! 🎬") }
+            ui.post { toast(if (stats != null) "Clipe de ${secs}s salvo em Filmes/ReplayClip! 🎬\n$stats" else "Clipe de ${secs}s salvo em Filmes/ReplayClip! 🎬") }
         } catch (e: Exception) {
             uri?.let { runCatching { contentResolver.delete(it, null, null) } }
             ui.post { toast("Erro ao salvar: ${e.message}") }
