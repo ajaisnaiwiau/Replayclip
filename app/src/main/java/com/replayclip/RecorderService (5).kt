@@ -549,13 +549,31 @@ class RecorderService : Service() {
         runCatching { mux.writeSampleData(track, ByteBuffer.wrap(s.data), bi) }
     }
 
-    private fun closeManualOutput(deleteFile: Boolean) {
-        runCatching { manualMux?.stop() }
-        runCatching { manualMux?.release() }
-        runCatching { manualPfd?.close() }
+    /**
+     * Finaliza o MP4 manual e publica-o na galeria. O MediaStore mantém o ficheiro
+     * pendente enquanto o muxer escreve; só o torna visível depois de mux.stop().
+     */
+    private fun closeManualOutput(deleteFile: Boolean): Boolean {
+        val mux = manualMux
+        val pfd = manualPfd
+        val uri = manualUri
+        var muxStopped = false
 
-        if (deleteFile) {
-            manualUri?.let { runCatching { contentResolver.delete(it, null, null) } }
+        if (mux != null) {
+            muxStopped = runCatching { mux.stop() }.isSuccess
+            runCatching { mux.release() }
+        }
+        runCatching { pfd?.close() }
+
+        if (uri != null) {
+            if (deleteFile || mux == null || !muxStopped) {
+                runCatching { contentResolver.delete(uri, null, null) }
+            } else if (Build.VERSION.SDK_INT >= 29) {
+                val done = ContentValues().apply {
+                    put(MediaStore.Video.Media.IS_PENDING, 0)
+                }
+                runCatching { contentResolver.update(uri, done, null, null) }
+            }
         }
 
         manualMux = null
@@ -565,6 +583,7 @@ class RecorderService : Service() {
         manualATrack = -1
         manualBase = -1L
         manualPending.clear()
+        return mux != null && muxStopped && !deleteFile
     }
 
     private fun regularizeVideoPts(rawUs: Long): Long {
@@ -944,6 +963,7 @@ class RecorderService : Service() {
                     put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
                     if (Build.VERSION.SDK_INT >= 29) {
                         put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/ReplayClip")
+                        put(MediaStore.Video.Media.IS_PENDING, 1)
                     }
                 }
                 val uri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
@@ -1013,20 +1033,34 @@ class RecorderService : Service() {
             manualPaused = false
             manualPauseStartedUs = 0L
             manualOn = false
-            try {
-                closeManualOutput(deleteFile = false)
-                ui.post { toast("Gravação manual salva! 🎬") }
-            } catch (e: Exception) {
-                closeManualOutput(deleteFile = true)
-                ui.post { toast("Erro ao parar: ${e.message}") }
-            } finally {
-                manualActive = false
-                manualPaused = false
-                manualPauseStartedUs = 0L
-                manualPausedTotalUs = 0L
-                manualOn = false
-                updateOverlay()
+
+            // O trabalho de gravação é serializado: ao finalizar na mesma fila,
+            // todos os samples já enfileirados são processados antes de fechar o MP4.
+            runCatching {
+                writer.execute {
+                    val saved = synchronized(muxLock) {
+                        closeManualOutput(deleteFile = false)
+                    }
+                    ui.post {
+                        toast(if (saved) "Gravação manual salva em Filmes/ReplayClip 🎬"
+                              else "Gravação muito curta: nenhum vídeo foi salvo.")
+                        updateOverlay()
+                    }
+                }
+            }.onFailure {
+                val saved = closeManualOutput(deleteFile = false)
+                ui.post {
+                    toast(if (saved) "Gravação manual salva em Filmes/ReplayClip 🎬"
+                          else "Gravação muito curta: nenhum vídeo foi salvo.")
+                    updateOverlay()
+                }
             }
+
+            manualActive = false
+            manualPaused = false
+            manualPauseStartedUs = 0L
+            manualPausedTotalUs = 0L
+            manualOn = false
         }
     }
 
