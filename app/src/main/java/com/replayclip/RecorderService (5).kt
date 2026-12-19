@@ -1081,6 +1081,12 @@ class RecorderService : Service() {
 
     private fun addOverlay() {
         if (overlay != null) return
+        // A permissão de sobreposição é separada das permissões do gravador.
+        // Nunca deixe a falta dela derrubar a sessão de captura.
+        if (!Settings.canDrawOverlays(this)) {
+            toast("Permita a bolinha flutuante nas configurações do Android.")
+            return
+        }
         val wm = getSystemService(WINDOW_SERVICE) as WindowManager
         val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -1155,7 +1161,15 @@ class RecorderService : Service() {
         if (activeMode != MODE_MANUAL) box.addView(overlayClipBtn)
         overlay = box
         overlayParams = params
-        wm.addView(box, params)
+        try {
+            wm.addView(box, params)
+        } catch (e: Exception) {
+            // Uma falha de overlay não pode cancelar a gravação de vídeo.
+            overlay = null
+            overlayParams = null
+            toast("Não consegui mostrar a bolinha. Confira a permissão de sobreposição.")
+            return
+        }
 
         // Arraste qualquer parte dos controles para mudar a barra de posição.
         val dragTouchListener = View.OnTouchListener { touchedView, event ->
