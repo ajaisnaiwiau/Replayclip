@@ -707,106 +707,145 @@ class RecorderService : Service() {
         var enc: MediaCodec? = null
 
         try {
-            val fmt = AudioFormat.Builder()
-                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                .setSampleRate(SAMPLE_RATE)
-                .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
-                .build()
-
-            val minBuf = AudioRecord.getMinBufferSize(
-                SAMPLE_RATE,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT
+            // O Android pode recusar 48 kHz mono em alguns firmwares.
+            // Testa taxas e canais alternativos e configura o AAC com o formato aceito.
+            data class CaptureFormat(val rate: Int, val channels: Int, val mask: Int)
+            val formats = listOf(
+                CaptureFormat(48000, 2, AudioFormat.CHANNEL_IN_STEREO),
+                CaptureFormat(48000, 1, AudioFormat.CHANNEL_IN_MONO),
+                CaptureFormat(44100, 2, AudioFormat.CHANNEL_IN_STEREO),
+                CaptureFormat(44100, 1, AudioFormat.CHANNEL_IN_MONO),
+                CaptureFormat(32000, 1, AudioFormat.CHANNEL_IN_MONO),
+                CaptureFormat(16000, 1, AudioFormat.CHANNEL_IN_MONO)
             )
-            val bufBytes = max(minBuf, 4096) * 4
+            var chosen: CaptureFormat? = null
 
             if (audioSource == AUDIO_INTERNAL || audioSource == AUDIO_MIX) {
-            try {
-                val cfg = AudioPlaybackCaptureConfiguration.Builder(p)
-                    .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
-                    .addMatchingUsage(AudioAttributes.USAGE_GAME)
-                    .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
-                    .build()
-
-                val r = AudioRecord.Builder()
-                    .setAudioFormat(fmt)
-                    .setBufferSizeInBytes(bufBytes)
-                    .setAudioPlaybackCaptureConfig(cfg)
-                    .build()
-
-                if (r.state == AudioRecord.STATE_INITIALIZED) sysRec = r else r.release()
-            } catch (ex: Exception) {
-                // Captura de áudio interno é opcional.
-            }
+                for (candidate in formats) {
+                    var candidateRecord: AudioRecord? = null
+                    try {
+                        val fmt = AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(candidate.rate)
+                            .setChannelMask(candidate.mask)
+                            .build()
+                        val minBuf = AudioRecord.getMinBufferSize(
+                            candidate.rate, candidate.mask, AudioFormat.ENCODING_PCM_16BIT
+                        )
+                        if (minBuf <= 0) continue
+                        val cfg = AudioPlaybackCaptureConfiguration.Builder(p)
+                            .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                            .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                            .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                            .build()
+                        val r = AudioRecord.Builder()
+                            .setAudioFormat(fmt)
+                            .setBufferSizeInBytes(max(minBuf * 4, 8192))
+                            .setAudioPlaybackCaptureConfig(cfg)
+                            .build()
+                        candidateRecord = r
+                        if (r.state == AudioRecord.STATE_INITIALIZED) {
+                            r.startRecording()
+                            if (r.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                                sysRec = r
+                                chosen = candidate
+                                break
+                            }
+                        }
+                        runCatching { r.release() }
+                    } catch (_: Exception) {
+                        runCatching { candidateRecord?.release() }
+                    }
+                }
             }
 
             if (audioSource == AUDIO_MIC || audioSource == AUDIO_MIX) {
+                val micFormats = if (chosen != null) listOf(chosen!!) else formats
                 val sources = intArrayOf(
                     MediaRecorder.AudioSource.VOICE_RECOGNITION,
                     MediaRecorder.AudioSource.MIC
                 )
-
-                for (src in sources) {
-                    try {
-                        val r = AudioRecord.Builder()
-                            .setAudioSource(src)
-                            .setAudioFormat(fmt)
-                            .setBufferSizeInBytes(bufBytes)
-                            .build()
-
-                        if (r.state == AudioRecord.STATE_INITIALIZED) {
-                            micRec = r
-                            break
-                        } else {
-                            r.release()
+                micLoop@ for (candidate in micFormats) {
+                    val fmt = AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(candidate.rate)
+                        .setChannelMask(candidate.mask)
+                        .build()
+                    val minBuf = AudioRecord.getMinBufferSize(
+                        candidate.rate, candidate.mask, AudioFormat.ENCODING_PCM_16BIT
+                    )
+                    if (minBuf <= 0) continue
+                    for (source in sources) {
+                        var r: AudioRecord? = null
+                        try {
+                            r = AudioRecord.Builder()
+                                .setAudioSource(source)
+                                .setAudioFormat(fmt)
+                                .setBufferSizeInBytes(max(minBuf * 4, 8192))
+                                .build()
+                            if (r.state == AudioRecord.STATE_INITIALIZED) {
+                                r.startRecording()
+                                if (r.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                                    micRec = r
+                                    if (chosen == null) chosen = candidate
+                                    break@micLoop
+                                }
+                            }
+                            runCatching { r.release() }
+                        } catch (_: Exception) {
+                            runCatching { r?.release() }
                         }
-                    } catch (ex: Exception) {
-                        // Tenta a próxima fonte de microfone.
                     }
                 }
             }
 
             val s = sysRec
             val m = micRec
-            if (s == null && m == null) return
+            val capture = chosen
+            if (capture == null || (s == null && m == null)) {
+                ui.post {
+                    toast(
+                        if (audioSource == AUDIO_INTERNAL || audioSource == AUDIO_MIX)
+                            "O Android bloqueou a captura de áudio deste aplicativo/jogo. O vídeo continuará gravando."
+                        else
+                            "Não foi possível iniciar o microfone. O vídeo continuará gravando."
+                    )
+                }
+                return
+            }
 
+            val channels = capture.channels
             val af = MediaFormat.createAudioFormat(
-                MediaFormat.MIMETYPE_AUDIO_AAC,
-                SAMPLE_RATE,
-                1
+                MediaFormat.MIMETYPE_AUDIO_AAC, capture.rate, channels
             ).apply {
                 setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
                 setInteger(MediaFormat.KEY_BIT_RATE, activeAudioBitrate)
-                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384)
+                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 32768)
             }
-
             val e = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
             e.configure(af, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             e.start()
             enc = e
 
-            s?.startRecording()
-            m?.startRecording()
-
-            val a = ShortArray(2048)
-            val b = ShortArray(2048)
+            val sampleCapacity = 2048 * channels
+            val a = ShortArray(sampleCapacity)
+            val b = ShortArray(sampleCapacity)
             val info = MediaCodec.BufferInfo()
-
-            // Relógio contínuo baseado na quantidade de frames capturados.
-            // Assim, os PTS não dependem do tempo variável de cada read().
             val audioStartPtsUs = System.nanoTime() / 1000L
             var audioFramesCaptured = 0L
 
             while (recording) {
-                // Leituras NÃO bloqueantes: um AudioRecord não fica esperando o outro
-                // e não segura a thread de captura por dezenas de milissegundos.
                 val n = if (s != null) {
                     s.read(a, 0, a.size, AudioRecord.READ_NON_BLOCKING)
                 } else {
                     m!!.read(a, 0, a.size, AudioRecord.READ_NON_BLOCKING)
                 }
-
-                if (n < 0) break
+                if (n < 0) {
+                    if (!recording) break
+                    drain(e, info, audio, false, 0)
+                    Thread.sleep(5)
+                    continue
+                }
                 if (n == 0) {
                     drain(e, info, audio, false, 0)
                     Thread.sleep(2)
@@ -814,11 +853,11 @@ class RecorderService : Service() {
                 }
 
                 if (s != null && m != null) {
-                    // O microfone nunca bloqueia a captura do áudio do jogo.
-                    val k = m.read(b, 0, n, AudioRecord.READ_NON_BLOCKING).coerceAtLeast(0)
+                    val k = m.read(b, 0, minOf(n, b.size), AudioRecord.READ_NON_BLOCKING)
+                        .coerceAtLeast(0)
                     for (i in 0 until n) {
-                        val mv = if (i < k) (b[i] * MIC_GAIN).toInt() else 0
-                        a[i] = (a[i] + mv).coerceIn(-32768, 32767).toShort()
+                        val mic = if (i < k) (b[i] * MIC_GAIN).toInt() else 0
+                        a[i] = (a[i] + mic).coerceIn(-32768, 32767).toShort()
                     }
                 } else if (s == null) {
                     for (i in 0 until n) {
@@ -826,10 +865,10 @@ class RecorderService : Service() {
                     }
                 }
 
-                val pts = audioStartPtsUs + audioFramesCaptured * 1_000_000L / SAMPLE_RATE
-                audioFramesCaptured += n.toLong()
-
-                val idx = e.dequeueInputBuffer(0)
+                val frames = n / channels
+                val pts = audioStartPtsUs + audioFramesCaptured * 1_000_000L / capture.rate
+                audioFramesCaptured += frames.toLong()
+                val idx = e.dequeueInputBuffer(10000)
                 if (idx >= 0) {
                     val ib = e.getInputBuffer(idx)
                     if (ib != null && ib.capacity() >= n * 2) {
@@ -843,8 +882,8 @@ class RecorderService : Service() {
                 }
                 drain(e, info, audio, false, 0)
             }
-        } catch (e: Exception) {
-            // áudio é extra: se falhar, o vídeo continua
+        } catch (ex: Exception) {
+            ui.post { toast("Áudio indisponível; o vídeo continuará gravando. " + (ex.message ?: "")) }
         } finally {
             runCatching { sysRec?.stop() }
             runCatching { sysRec?.release() }
